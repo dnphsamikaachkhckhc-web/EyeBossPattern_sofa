@@ -1,1 +1,33 @@
+name: Build Plugin
 
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Download OTAPI if missing
+        run: |
+          if [ ! -f OTAPI.dll ]; then
+            curl -L -o OTAPI.dll "https://github.com/dnphsamikaachkhckhc-web/EyeBossTrueEyeAllPlayers/releases/download/1.0/OTAPI.dll"
+          fi
+
+      - name: Build DLL
+        run: dotnet build EyeBossPattern_sofa.csproj -c Release -o output
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: EyeBossPattern_sofa-DLL
+          path: output/EyeBossPattern_sofa.dll
