@@ -14,15 +14,16 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 5, 3);
+        public override Version Version => new Version(1, 5, 5);
 
         private const int CircleEyeCount = 10;
-        private const float CircleRadius = 380f;
-        private const float ArenaMaxRadius = 340f;
+        private const float CircleRadius = 320f;
+        private const float ArenaMaxRadius = 290f;
         private const int LaserDurationTicks = 45;
 
-        private const int SphereFollowTicks = 180;
-        private const float SphereDashSpeed = 26f;
+        private const int SphereFollowTicks = 180;      // 3 วินาทีที่ติดตามผู้เล่นก่อนพุ่ง
+        private const float SphereFollowLerp = 0.08f;     // ความนุ่มนวลตอนตาม (ลดอาการกระตุก)
+        private const float SphereDashSpeed = 48f;        // พุ่งเร็วขึ้นมากตอนเข้าหาผู้เล่น
 
         private class BossState
         {
@@ -94,7 +95,6 @@ namespace EyeBossPattern_sofa
                 NPC eye = Main.npc[newIdx];
                 if (eye != null)
                 {
-                    eye.aiStyle = -1;
                     eye.position.X = worldPos.X - eye.width * 0.5f;
                     eye.position.Y = worldPos.Y - eye.height * 0.5f;
                     eye.velocity = Vector2.Zero;
@@ -163,7 +163,6 @@ namespace EyeBossPattern_sofa
                     continue;
                 }
 
-                eye.aiStyle = -1;
                 eye.dontTakeDamage = true;
                 eye.noGravity = true;
                 eye.noTileCollide = true;
@@ -271,7 +270,7 @@ namespace EyeBossPattern_sofa
 
         private void PositionBossAboveArena(NPC boss, Vector2 arenaCenter)
         {
-            Vector2 desiredBossCenter = arenaCenter + new Vector2(0f, -260f);
+            Vector2 desiredBossCenter = arenaCenter + new Vector2(0f, -240f);
             boss.Center = Vector2.Lerp(boss.Center, desiredBossCenter, 0.25f);
             boss.velocity = Vector2.Zero;
 
@@ -498,24 +497,28 @@ namespace EyeBossPattern_sofa
 
                     if (task.Timer < SphereFollowTicks)
                     {
+                        // ติดตามผู้เล่นแบบนุ่มนวลด้วย velocity เพื่อลดอาการกระตุก
                         if (target != null && target.active && !target.dead)
                         {
                             Vector2 desiredPos = target.Center + new Vector2(0f, -110f);
                             Vector2 toDesired = desiredPos - proj.Center;
-                            proj.velocity = toDesired * 0.14f;
+                            Vector2 desiredVel = toDesired * SphereFollowLerp;
+                            proj.velocity = Vector2.Lerp(proj.velocity, desiredVel, 0.25f);
                         }
                         else
                         {
-                            proj.velocity = Vector2.Zero;
+                            proj.velocity = Vector2.Lerp(proj.velocity, Vector2.Zero, 0.2f);
                         }
 
                         if (task.Timer % 20 == 0)
                         {
+                            proj.netUpdate = true;
                             NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
                         }
                     }
                     else
                     {
+                        // ครบเวลาติดตาม -> พุ่งเข้าหาผู้เล่นด้วยความเร็วสูงมาก
                         task.Launched = true;
                         Vector2 targetPos = (target != null && target.active && !target.dead)
                             ? target.Center
@@ -563,7 +566,7 @@ namespace EyeBossPattern_sofa
                     }
                     else
                     {
-                        eye.Center = p.Center + new Vector2(0f, -180f);
+                        eye.Center = p.Center + new Vector2(0f, -150f);
                         eye.velocity = Vector2.Zero;
                         eye.dontTakeDamage = true;
                         eye.netUpdate = true;
@@ -573,7 +576,7 @@ namespace EyeBossPattern_sofa
 
                 if (validPlayer && !state.PlayerTrueEyes.ContainsKey(pIdx))
                 {
-                    Vector2 spawnPos = p.Center + new Vector2(0f, -180f);
+                    Vector2 spawnPos = p.Center + new Vector2(0f, -150f);
                     int newIdx = SpawnTrueEyeAt(spawnPos);
                     if (IsValidNpcIndex(newIdx))
                     {
