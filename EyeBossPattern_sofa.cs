@@ -14,16 +14,20 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 4, 5);
+        public override Version Version => new Version(1, 4, 7);
 
         private const int CircleEyeCount = 10;
-        private const float CircleRadius = 380f;      // รัศมีวงกลม True Eye (~23.7 บล็อก)
-        private const float ArenaMaxRadius = 340f;    // ขอบเขตสูงสุดที่ผู้เล่นขยับได้ภายในวงกลมเดียวกัน
-        private const int LaserDurationTicks = 45;    // อายุลำแสงเลเซอร์แต่ละเส้น (ticks)
+        private const float CircleRadius = 380f;
+        private const float ArenaMaxRadius = 340f;
+        private const int LaserDurationTicks = 45;
+
+        private const int SphereFollowTicks = 180;      // เวลาติดตามผู้เล่นก่อนพุ่ง (180 ticks = 3 วินาที)
+        private const float SphereDashSpeed = 26f;        // ความเร็วสูงตอนพุ่งใส่ผู้เล่น
 
         private class BossState
         {
             public bool MaxHpSet = false;
+            public bool SawTransform = false;
             public bool IsTransforming = false;
             public bool Phase2Completed = false;
             public int Phase2Timer = 0;
@@ -33,13 +37,8 @@ namespace EyeBossPattern_sofa
             public float CircleAngleOffset = 0f;
             public Vector2 ArenaCenter = Vector2.Zero;
 
-            // เก็บ whoAmI ของ True Eye บนหัวผู้เล่น (เฟส 2)
             public readonly Dictionary<int, int> PlayerTrueEyes = new Dictionary<int, int>();
-
-            // เก็บ whoAmI ของ True Eye วงกลมเฟส 3
             public readonly List<int> CircleTrueEyes = new List<int>();
-
-            // เก็บ whoAmI ของลำแสงเลเซอร์ที่ยิงออกไปแล้ว เพื่อเช็กว่าเลเซอร์หมดหรือยัง
             public readonly List<int> ActiveLasers = new List<int>();
         }
 
@@ -157,27 +156,27 @@ namespace EyeBossPattern_sofa
                 _bossStates[whoAmI] = state;
             }
 
-            // 1. ตั้ง Max HP เป็น 10429 ตอนเกิดครั้งแรก
             if (!state.MaxHpSet)
             {
                 state.MaxHpSet = true;
                 npc.lifeMax = 10429;
                 npc.life = 10429;
+                npc.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
             }
 
-            // 2. ช่วงกำลังเข้าเฟส 2 -> อมตะชั่วคราว
             if (!state.Phase2Completed && (npc.ai[0] == 1f || npc.ai[0] == 2f))
             {
+                state.SawTransform = true;
                 if (!state.IsTransforming)
                 {
                     state.IsTransforming = true;
                     npc.dontTakeDamage = true;
+                    npc.netUpdate = true;
                     NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
                 }
             }
-            // 3. เข้าเฟส 2 เสร็จสมบูรณ์ -> ปลดอมตะ + ฮีลเต็ม 100% รอบเดียว
-            else if (!state.Phase2Completed && npc.ai[0] >= 3f)
+            else if (!state.Phase2Completed && (npc.ai[0] >= 3f || (state.SawTransform && npc.ai[0] == 0f && npc.life < npc.lifeMax)))
             {
                 state.IsTransforming = false;
                 state.Phase2Completed = true;
@@ -185,12 +184,12 @@ namespace EyeBossPattern_sofa
                 npc.dontTakeDamage = false;
                 npc.lifeMax = 10429;
                 npc.life = npc.lifeMax;
+                npc.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
 
                 SyncAndPositionTrueEyes(state);
             }
 
-            // 4. ตรวจเงื่อนไขเข้าสู่เฟส 3 เมื่อเลือดเหลือ <= 10%
             if (!state.Phase3Triggered && npc.life <= npc.lifeMax / 10)
             {
                 state.Phase3Triggered = true;
@@ -198,24 +197,16 @@ namespace EyeBossPattern_sofa
 
                 TSPlayer.All.SendMessage("YOU SHOULD BURN IN HELL, KID.", new Color(255, 60, 60));
 
-                // ลบลูกตาบนหัวผู้เล่นของเฟส 2 เพื่อเปลี่ยนเป็นวงกลมเฟส 3
                 CleanupPlayerTrueEyes(state);
 
-                // กำหนดจุดศูนย์กลางวงกลมเดียวให้ทุกคนอยู่รวมกัน
                 Player anchorPlayer = GetFocusPlayer(npc.Center);
                 state.ArenaCenter = (anchorPlayer != null) ? anchorPlayer.Center : npc.Center;
 
-                // ดึงผู้เล่นทุกคนเข้ามารวมในวงกลมเดียวกันทันที
                 PullAndTrapPlayersInCircle(state.ArenaCenter);
-
-                // จัดตำแหน่งบอสให้อยู่ด้านบนจ้องผู้เล่นในวงกลม
                 PositionBossAboveArena(npc, state.ArenaCenter);
-
-                // เสก True Eye เรียงเป็นวงกลมรอบลานประลองเดียวกัน
                 SpawnCircleTrueEyes(state);
             }
 
-            // 5. ทำงานตามเฟส
             if (state.Phase3Triggered)
             {
                 PositionBossAboveArena(npc, state.ArenaCenter);
@@ -243,6 +234,7 @@ namespace EyeBossPattern_sofa
             Vector2 toArena = arenaCenter - boss.Center;
             boss.rotation = toArena.ToRotation() - MathHelper.PiOver2;
             boss.direction = (arenaCenter.X >= boss.Center.X) ? 1 : -1;
+            boss.netUpdate = true;
 
             NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
         }
@@ -388,6 +380,7 @@ namespace EyeBossPattern_sofa
                 eye.velocity = Vector2.Zero;
                 eye.dontTakeDamage = true;
                 eye.rotation = inwardDir.ToRotation();
+                eye.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eyeIdx);
 
                 if (i == activeShooterIndex)
@@ -419,6 +412,7 @@ namespace EyeBossPattern_sofa
             if (boss.dontTakeDamage != laserActive)
             {
                 boss.dontTakeDamage = laserActive;
+                boss.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
             }
         }
@@ -456,22 +450,39 @@ namespace EyeBossPattern_sofa
 
                 if (!task.Launched)
                 {
-                    proj.velocity = Vector2.Zero;
                     proj.timeLeft = 360;
 
-                    if (task.Timer >= 180)
+                    Player target = (task.TargetPlayerIndex >= 0 && task.TargetPlayerIndex < Main.maxPlayers)
+                        ? Main.player[task.TargetPlayerIndex]
+                        : null;
+
+                    if (task.Timer < SphereFollowTicks)
+                    {
+                        // ติดตามผู้เล่นก่อนพุ่ง (ลอยตามเหนือตำแหน่งผู้เล่น)
+                        if (target != null && target.active && !target.dead)
+                        {
+                            Vector2 desiredPos = target.Center + new Vector2(0f, -110f);
+                            Vector2 toDesired = desiredPos - proj.Center;
+                            proj.velocity = toDesired * 0.14f;
+                            proj.Center += proj.velocity;
+                            proj.velocity = Vector2.Zero;
+                        }
+                        else
+                        {
+                            proj.velocity = Vector2.Zero;
+                        }
+
+                        if (task.Timer % 6 == 0)
+                        {
+                            NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
+                        }
+                    }
+                    else // ครบเวลาติดตาม -> พุ่งใส่ผู้เล่นด้วยความเร็วสูงทันที!
                     {
                         task.Launched = true;
-                        Vector2 targetPos = proj.Center + new Vector2(0f, 300f);
-
-                        if (task.TargetPlayerIndex >= 0 && task.TargetPlayerIndex < Main.maxPlayers)
-                        {
-                            Player target = Main.player[task.TargetPlayerIndex];
-                            if (target != null && target.active && !target.dead)
-                            {
-                                targetPos = target.Center;
-                            }
-                        }
+                        Vector2 targetPos = (target != null && target.active && !target.dead)
+                            ? target.Center
+                            : (proj.Center + new Vector2(0f, 300f));
 
                         Vector2 dir = targetPos - proj.Center;
                         if (dir.LengthSquared() < 0.001f)
@@ -483,7 +494,7 @@ namespace EyeBossPattern_sofa
                             dir.Normalize();
                         }
 
-                        proj.velocity = dir * 16f;
+                        proj.velocity = dir * SphereDashSpeed;
                         NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
                         _activeSpheres.RemoveAt(i);
                     }
@@ -506,6 +517,7 @@ namespace EyeBossPattern_sofa
                         if (eye != null && eye.active && _managedTrueEyes.Contains(eye.whoAmI))
                         {
                             eye.active = false;
+                            eye.netUpdate = true;
                             NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eye.whoAmI);
                         }
                         if (eyeIdx >= 0) _managedTrueEyes.Remove(eyeIdx);
@@ -516,6 +528,7 @@ namespace EyeBossPattern_sofa
                         eye.Center = p.Center + new Vector2(0f, -180f);
                         eye.velocity = Vector2.Zero;
                         eye.dontTakeDamage = true;
+                        eye.netUpdate = true;
                         NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eye.whoAmI);
                     }
                 }
@@ -589,6 +602,7 @@ namespace EyeBossPattern_sofa
                 if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
                 {
                     Main.npc[eyeIdx].active = false;
+                    Main.npc[eyeIdx].netUpdate = true;
                     NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eyeIdx);
                 }
             }
@@ -605,6 +619,7 @@ namespace EyeBossPattern_sofa
                 if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
                 {
                     Main.npc[eyeIdx].active = false;
+                    Main.npc[eyeIdx].netUpdate = true;
                     NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eyeIdx);
                 }
             }
