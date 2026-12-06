@@ -13,7 +13,7 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 5, 0);
+        public override Version Version => new Version(1, 5, 2);
 
         private const int CircleEyeCount = 10;
         private const float CircleRadius = 380f;
@@ -73,32 +73,41 @@ namespace EyeBossPattern_sofa
             base.Dispose(disposing);
         }
 
+        private bool IsValidNpcIndex(int idx)
+        {
+            return idx > 0 && idx < Main.maxNPCs && idx < Main.npc.Length;
+        }
+
         private int SpawnTrueEyeAt(Vector2 worldPos)
         {
             int newIdx = NPC.NewNPC(
-                NPC.GetBossSpawnSource(-1),
                 (int)worldPos.X,
                 (int)worldPos.Y,
                 NPCID.MoonLordFreeEye,
                 0
             );
 
-            if (newIdx >= 0 && newIdx < Main.maxNPCs)
+            if (IsValidNpcIndex(newIdx))
             {
                 NPC eye = Main.npc[newIdx];
-                eye.position.X = worldPos.X - eye.width * 0.5f;
-                eye.position.Y = worldPos.Y - eye.height * 0.5f;
-                eye.velocity = Vector2.Zero;
-                eye.noGravity = true;
-                eye.noTileCollide = true;
-                eye.dontTakeDamage = true;
-                eye.netUpdate = true;
+                if (eye != null)
+                {
+                    eye.aiStyle = -1;
+                    eye.position.X = worldPos.X - eye.width * 0.5f;
+                    eye.position.Y = worldPos.Y - eye.height * 0.5f;
+                    eye.velocity = Vector2.Zero;
+                    eye.noGravity = true;
+                    eye.noTileCollide = true;
+                    eye.dontTakeDamage = true;
+                    eye.netUpdate = true;
 
-                _managedTrueEyes.Add(newIdx);
-                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
+                    _managedTrueEyes.Add(newIdx);
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
+                    return newIdx;
+                }
             }
 
-            return newIdx;
+            return -1;
         }
 
         private void OnNpcKilled(NpcKilledEventArgs args)
@@ -139,7 +148,7 @@ namespace EyeBossPattern_sofa
             List<int> toRemove = new List<int>();
             foreach (int eyeIdx in _managedTrueEyes)
             {
-                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs)
+                if (!IsValidNpcIndex(eyeIdx))
                 {
                     toRemove.Add(eyeIdx);
                     continue;
@@ -152,6 +161,7 @@ namespace EyeBossPattern_sofa
                     continue;
                 }
 
+                eye.aiStyle = -1;
                 eye.dontTakeDamage = true;
                 eye.noGravity = true;
                 eye.noTileCollide = true;
@@ -352,7 +362,7 @@ namespace EyeBossPattern_sofa
                 Vector2 spawnPos = state.ArenaCenter + offset;
 
                 int newIdx = SpawnTrueEyeAt(spawnPos);
-                if (newIdx >= 0 && newIdx < Main.maxNPCs)
+                if (IsValidNpcIndex(newIdx))
                 {
                     state.CircleTrueEyes.Add(newIdx);
                 }
@@ -367,7 +377,7 @@ namespace EyeBossPattern_sofa
             for (int i = state.CircleTrueEyes.Count - 1; i >= 0; i--)
             {
                 int eyeIdx = state.CircleTrueEyes[i];
-                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs || !Main.npc[eyeIdx].active || Main.npc[eyeIdx].type != NPCID.MoonLordFreeEye)
+                if (!IsValidNpcIndex(eyeIdx) || Main.npc[eyeIdx] == null || !Main.npc[eyeIdx].active || Main.npc[eyeIdx].type != NPCID.MoonLordFreeEye)
                 {
                     _managedTrueEyes.Remove(eyeIdx);
                     state.CircleTrueEyes.RemoveAt(i);
@@ -394,7 +404,9 @@ namespace EyeBossPattern_sofa
             for (int i = 0; i < count; i++)
             {
                 int eyeIdx = state.CircleTrueEyes[i];
+                if (!IsValidNpcIndex(eyeIdx)) continue;
                 NPC eye = Main.npc[eyeIdx];
+                if (eye == null || !eye.active) continue;
 
                 float angle = state.CircleAngleOffset + (MathHelper.TwoPi / count) * i;
                 Vector2 outwardDir = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle));
@@ -417,7 +429,7 @@ namespace EyeBossPattern_sofa
                         ProjectileID.PhantasmalDeathray,
                         60,
                         2f,
-                        Main.myPlayer
+                        255
                     );
 
                     if (projIdx >= 0 && projIdx < Main.maxProjectiles)
@@ -473,7 +485,10 @@ namespace EyeBossPattern_sofa
 
                 if (!task.Launched)
                 {
-                    proj.timeLeft = 360;
+                    if (proj.timeLeft < 60)
+                    {
+                        proj.timeLeft = 360;
+                    }
 
                     Player target = (task.TargetPlayerIndex >= 0 && task.TargetPlayerIndex < Main.maxPlayers)
                         ? Main.player[task.TargetPlayerIndex]
@@ -485,15 +500,14 @@ namespace EyeBossPattern_sofa
                         {
                             Vector2 desiredPos = target.Center + new Vector2(0f, -110f);
                             Vector2 toDesired = desiredPos - proj.Center;
-                            proj.Center += toDesired * 0.14f;
-                            proj.velocity = Vector2.Zero;
+                            proj.velocity = toDesired * 0.14f;
                         }
                         else
                         {
                             proj.velocity = Vector2.Zero;
                         }
 
-                        if (task.Timer % 6 == 0)
+                        if (task.Timer % 20 == 0)
                         {
                             NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
                         }
@@ -516,6 +530,7 @@ namespace EyeBossPattern_sofa
                         }
 
                         proj.velocity = dir * SphereDashSpeed;
+                        proj.netUpdate = true;
                         NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
                         _activeSpheres.RemoveAt(i);
                     }
@@ -532,7 +547,7 @@ namespace EyeBossPattern_sofa
 
                 if (state.PlayerTrueEyes.TryGetValue(pIdx, out int eyeIdx))
                 {
-                    NPC eye = (eyeIdx >= 0 && eyeIdx < Main.maxNPCs) ? Main.npc[eyeIdx] : null;
+                    NPC eye = IsValidNpcIndex(eyeIdx) ? Main.npc[eyeIdx] : null;
                     if (!validPlayer || eye == null || !eye.active || eye.type != NPCID.MoonLordFreeEye)
                     {
                         if (eye != null && eye.active && _managedTrueEyes.Contains(eye.whoAmI))
@@ -558,7 +573,7 @@ namespace EyeBossPattern_sofa
                 {
                     Vector2 spawnPos = p.Center + new Vector2(0f, -180f);
                     int newIdx = SpawnTrueEyeAt(spawnPos);
-                    if (newIdx >= 0 && newIdx < Main.maxNPCs)
+                    if (IsValidNpcIndex(newIdx))
                     {
                         state.PlayerTrueEyes[pIdx] = newIdx;
                     }
@@ -573,7 +588,7 @@ namespace EyeBossPattern_sofa
                 int pIdx = kvp.Key;
                 int eyeIdx = kvp.Value;
 
-                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs) continue;
+                if (!IsValidNpcIndex(eyeIdx)) continue;
                 NPC eye = Main.npc[eyeIdx];
                 if (eye == null || !eye.active) continue;
 
@@ -584,7 +599,7 @@ namespace EyeBossPattern_sofa
                     ProjectileID.PhantasmalSphere,
                     45,
                     2f,
-                    Main.myPlayer
+                    255
                 );
 
                 if (projIdx >= 0 && projIdx < Main.maxProjectiles)
@@ -593,6 +608,7 @@ namespace EyeBossPattern_sofa
                     proj.friendly = false;
                     proj.hostile = true;
                     proj.timeLeft = 360;
+                    proj.netUpdate = true;
                     NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, projIdx);
 
                     _activeSpheres.Add(new SphereTask
@@ -612,7 +628,7 @@ namespace EyeBossPattern_sofa
             {
                 int eyeIdx = kvp.Value;
                 _managedTrueEyes.Remove(eyeIdx);
-                if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
+                if (IsValidNpcIndex(eyeIdx) && Main.npc[eyeIdx].active)
                 {
                     Main.npc[eyeIdx].active = false;
                     Main.npc[eyeIdx].netUpdate = true;
@@ -629,7 +645,7 @@ namespace EyeBossPattern_sofa
             foreach (int eyeIdx in state.CircleTrueEyes)
             {
                 _managedTrueEyes.Remove(eyeIdx);
-                if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
+                if (IsValidNpcIndex(eyeIdx) && Main.npc[eyeIdx].active)
                 {
                     Main.npc[eyeIdx].active = false;
                     Main.npc[eyeIdx].netUpdate = true;
