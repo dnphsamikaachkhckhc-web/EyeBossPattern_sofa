@@ -14,16 +14,20 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 5, 5);
+        public override Version Version => new Version(1, 5, 7);
 
         private const int CircleEyeCount = 10;
-        private const float CircleRadius = 320f;
+        private const float CircleRadius = 280f;
         private const float ArenaMaxRadius = 290f;
         private const int LaserDurationTicks = 45;
 
-        private const int SphereFollowTicks = 180;      // 3 วินาทีที่ติดตามผู้เล่นก่อนพุ่ง
-        private const float SphereFollowLerp = 0.08f;     // ความนุ่มนวลตอนตาม (ลดอาการกระตุก)
-        private const float SphereDashSpeed = 48f;        // พุ่งเร็วขึ้นมากตอนเข้าหาผู้เล่น
+        private const int SphereFollowTicks = 180;
+        private const float SphereFollowLerp = 0.08f;
+        private const float SphereDashSpeed = 48f;
+
+        private const int BossHoverTicks = 70;
+        private const int BossDashTicks = 28;
+        private const float BossDashSpeed = 36f;
 
         private class BossState
         {
@@ -37,6 +41,10 @@ namespace EyeBossPattern_sofa
             public int Phase3Timer = 0;
             public float CircleAngleOffset = 0f;
             public Vector2 ArenaCenter = Vector2.Zero;
+
+            public bool IsDashingAtPlayer = false;
+            public int DashStateTimer = 0;
+            public Vector2 DashVelocity = Vector2.Zero;
 
             public readonly Dictionary<int, int> PlayerTrueEyes = new Dictionary<int, int>();
             public readonly List<int> CircleTrueEyes = new List<int>();
@@ -204,6 +212,8 @@ namespace EyeBossPattern_sofa
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
             }
 
+            bool transformSignal = (npc.ai[0] == 1f || npc.ai[0] == 2f || npc.ai[0] >= 3f || npc.life <= npc.lifeMax / 2);
+
             if (!state.Phase2Completed && (npc.ai[0] == 1f || npc.ai[0] == 2f))
             {
                 state.SawTransform = true;
@@ -215,7 +225,7 @@ namespace EyeBossPattern_sofa
                     NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
                 }
             }
-            else if (!state.Phase2Completed && (npc.ai[0] >= 3f || (state.SawTransform && npc.ai[0] == 0f && npc.life < npc.lifeMax)))
+            else if (!state.Phase2Completed && (npc.ai[0] >= 3f || (state.SawTransform && npc.life < npc.lifeMax) || (transformSignal && npc.life <= npc.lifeMax / 2)))
             {
                 state.IsTransforming = false;
                 state.Phase2Completed = true;
@@ -226,13 +236,16 @@ namespace EyeBossPattern_sofa
                 npc.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
 
+                TSPlayer.All.SendMessage("Phase 2 Active: Summoning True Eyes!", new Color(120, 220, 255));
                 SyncAndPositionTrueEyes(state);
             }
 
-            if (!state.Phase3Triggered && npc.life <= npc.lifeMax / 10)
+            if (!state.Phase3Triggered && state.Phase2Completed && npc.life <= npc.lifeMax / 10)
             {
                 state.Phase3Triggered = true;
                 state.Phase3Timer = 0;
+                state.IsDashingAtPlayer = false;
+                state.DashStateTimer = 0;
 
                 npc.dontTakeDamage = false;
                 npc.netUpdate = true;
@@ -246,13 +259,13 @@ namespace EyeBossPattern_sofa
                 state.ArenaCenter = (anchorPlayer != null) ? anchorPlayer.Center : npc.Center;
 
                 PullAndTrapPlayersInCircle(state.ArenaCenter);
-                PositionBossAboveArena(npc, state.ArenaCenter);
+                UpdateBossPhase3Movement(npc, state);
                 SpawnCircleTrueEyes(state);
             }
 
             if (state.Phase3Triggered)
             {
-                PositionBossAboveArena(npc, state.ArenaCenter);
+                UpdateBossPhase3Movement(npc, state);
                 PullAndTrapPlayersInCircle(state.ArenaCenter);
                 UpdatePhase3CircleAndLasers(npc, state);
             }
@@ -268,18 +281,82 @@ namespace EyeBossPattern_sofa
             }
         }
 
-        private void PositionBossAboveArena(NPC boss, Vector2 arenaCenter)
+        private void UpdateBossPhase3Movement(NPC boss, BossState state)
         {
-            Vector2 desiredBossCenter = arenaCenter + new Vector2(0f, -240f);
-            boss.Center = Vector2.Lerp(boss.Center, desiredBossCenter, 0.25f);
-            boss.velocity = Vector2.Zero;
+            Player targetPlayer = GetFocusPlayer(boss.Center);
+            state.DashStateTimer++;
 
-            Vector2 toArena = arenaCenter - boss.Center;
-            boss.rotation = toArena.ToRotation() - MathHelper.PiOver2;
-            boss.direction = (arenaCenter.X >= boss.Center.X) ? 1 : -1;
-            boss.netUpdate = true;
+            if (!state.IsDashingAtPlayer)
+            {
+                Vector2 hoverAnchor = (targetPlayer != null)
+                    ? Vector2.Lerp(state.ArenaCenter, targetPlayer.Center, 0.35f)
+                    : state.ArenaCenter;
+                Vector2 desiredBossCenter = hoverAnchor + new Vector2(0f, -220f);
 
-            NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+                Vector2 toHover = desiredBossCenter - boss.Center;
+                boss.velocity = toHover * 0.14f;
+
+                Vector2 aimPos = (targetPlayer != null) ? targetPlayer.Center : state.ArenaCenter;
+                Vector2 toAim = aimPos - boss.Center;
+                if (toAim.LengthSquared() > 0.001f)
+                {
+                    boss.rotation = toAim.ToRotation() - MathHelper.PiOver2;
+                    boss.direction = (aimPos.X >= boss.Center.X) ? 1 : -1;
+                }
+
+                if (state.DashStateTimer >= BossHoverTicks)
+                {
+                    state.IsDashingAtPlayer = true;
+                    state.DashStateTimer = 0;
+
+                    Vector2 dashTarget = (targetPlayer != null) ? targetPlayer.Center : state.ArenaCenter;
+                    Vector2 dir = dashTarget - boss.Center;
+                    if (dir.LengthSquared() < 0.001f)
+                    {
+                        dir = Vector2.UnitY;
+                    }
+                    else
+                    {
+                        dir.Normalize();
+                    }
+
+                    state.DashVelocity = dir * BossDashSpeed;
+                    boss.velocity = state.DashVelocity;
+                    boss.rotation = dir.ToRotation() - MathHelper.PiOver2;
+                    boss.direction = (dir.X >= 0f) ? 1 : -1;
+                    boss.netUpdate = true;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+                }
+                else if (state.DashStateTimer % 8 == 0)
+                {
+                    boss.netUpdate = true;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+                }
+            }
+            else
+            {
+                boss.velocity = state.DashVelocity;
+                if (state.DashVelocity.LengthSquared() > 0.001f)
+                {
+                    boss.rotation = state.DashVelocity.ToRotation() - MathHelper.PiOver2;
+                    boss.direction = (state.DashVelocity.X >= 0f) ? 1 : -1;
+                }
+
+                if (state.DashStateTimer % 4 == 0)
+                {
+                    boss.netUpdate = true;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+                }
+
+                if (state.DashStateTimer >= BossDashTicks)
+                {
+                    state.IsDashingAtPlayer = false;
+                    state.DashStateTimer = 0;
+                    boss.velocity *= 0.35f;
+                    boss.netUpdate = true;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+                }
+            }
         }
 
         private Player GetFocusPlayer(Vector2 fromPos)
@@ -497,7 +574,6 @@ namespace EyeBossPattern_sofa
 
                     if (task.Timer < SphereFollowTicks)
                     {
-                        // ติดตามผู้เล่นแบบนุ่มนวลด้วย velocity เพื่อลดอาการกระตุก
                         if (target != null && target.active && !target.dead)
                         {
                             Vector2 desiredPos = target.Center + new Vector2(0f, -110f);
@@ -518,7 +594,6 @@ namespace EyeBossPattern_sofa
                     }
                     else
                     {
-                        // ครบเวลาติดตาม -> พุ่งเข้าหาผู้เล่นด้วยความเร็วสูงมาก
                         task.Launched = true;
                         Vector2 targetPos = (target != null && target.active && !target.dead)
                             ? target.Center
@@ -566,7 +641,7 @@ namespace EyeBossPattern_sofa
                     }
                     else
                     {
-                        eye.Center = p.Center + new Vector2(0f, -150f);
+                        eye.Center = p.Center + new Vector2(0f, -120f);
                         eye.velocity = Vector2.Zero;
                         eye.dontTakeDamage = true;
                         eye.netUpdate = true;
@@ -576,7 +651,7 @@ namespace EyeBossPattern_sofa
 
                 if (validPlayer && !state.PlayerTrueEyes.ContainsKey(pIdx))
                 {
-                    Vector2 spawnPos = p.Center + new Vector2(0f, -150f);
+                    Vector2 spawnPos = p.Center + new Vector2(0f, -120f);
                     int newIdx = SpawnTrueEyeAt(spawnPos);
                     if (IsValidNpcIndex(newIdx))
                     {
