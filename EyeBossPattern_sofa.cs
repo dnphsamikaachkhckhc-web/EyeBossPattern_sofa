@@ -14,7 +14,7 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 4, 8);
+        public override Version Version => new Version(1, 4, 9);
 
         private const int CircleEyeCount = 10;
         private const float CircleRadius = 380f;
@@ -105,7 +105,6 @@ namespace EyeBossPattern_sofa
                 state.IsTransforming)
             {
                 args.Damage = 0;
-                args.Crit = false;
             }
         }
 
