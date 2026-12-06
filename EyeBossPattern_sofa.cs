@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Terraria;
-using Terraria.DataStructures;
 using Terraria.ID;
 using TerrariaApi.Server;
 using TShockAPI;
@@ -14,15 +13,15 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 4, 9);
+        public override Version Version => new Version(1, 5, 0);
 
         private const int CircleEyeCount = 10;
         private const float CircleRadius = 380f;
         private const float ArenaMaxRadius = 340f;
         private const int LaserDurationTicks = 45;
 
-        private const int SphereFollowTicks = 180;      // เวลาติดตามผู้เล่นก่อนพุ่ง (180 ticks = 3 วินาที)
-        private const float SphereDashSpeed = 26f;        // ความเร็วสูงตอนพุ่งใส่ผู้เล่น
+        private const int SphereFollowTicks = 180;
+        private const float SphereDashSpeed = 26f;
 
         private class BossState
         {
@@ -74,6 +73,34 @@ namespace EyeBossPattern_sofa
             base.Dispose(disposing);
         }
 
+        private int SpawnTrueEyeAt(Vector2 worldPos)
+        {
+            int newIdx = NPC.NewNPC(
+                NPC.GetBossSpawnSource(-1),
+                (int)worldPos.X,
+                (int)worldPos.Y,
+                NPCID.MoonLordFreeEye,
+                0
+            );
+
+            if (newIdx >= 0 && newIdx < Main.maxNPCs)
+            {
+                NPC eye = Main.npc[newIdx];
+                eye.position.X = worldPos.X - eye.width * 0.5f;
+                eye.position.Y = worldPos.Y - eye.height * 0.5f;
+                eye.velocity = Vector2.Zero;
+                eye.noGravity = true;
+                eye.noTileCollide = true;
+                eye.dontTakeDamage = true;
+                eye.netUpdate = true;
+
+                _managedTrueEyes.Add(newIdx);
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
+            }
+
+            return newIdx;
+        }
+
         private void OnNpcKilled(NpcKilledEventArgs args)
         {
             if (args.npc == null) return;
@@ -99,7 +126,6 @@ namespace EyeBossPattern_sofa
                 return;
             }
 
-            // ให้ทุกคนตีได้ดาเมจ 0 เฉพาะตอนที่บอสตาอยู่ในช่วงอมตะ (เฟส 3 ไม่อมตะ)
             if (args.Npc.type == NPCID.EyeofCthulhu &&
                 _bossStates.TryGetValue(args.Npc.whoAmI, out BossState state) &&
                 state.IsTransforming)
@@ -127,6 +153,8 @@ namespace EyeBossPattern_sofa
                 }
 
                 eye.dontTakeDamage = true;
+                eye.noGravity = true;
+                eye.noTileCollide = true;
                 eye.velocity = Vector2.Zero;
             }
 
@@ -195,7 +223,6 @@ namespace EyeBossPattern_sofa
                 state.Phase3Triggered = true;
                 state.Phase3Timer = 0;
 
-                // เข้าเฟส 3 บอสไม่อมตะ
                 npc.dontTakeDamage = false;
                 npc.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
@@ -324,18 +351,10 @@ namespace EyeBossPattern_sofa
                 Vector2 offset = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle)) * CircleRadius;
                 Vector2 spawnPos = state.ArenaCenter + offset;
 
-                int newIdx = NPC.NewNPC(new EntitySource_DebugCommand(), (int)spawnPos.X, (int)spawnPos.Y, NPCID.MoonLordFreeEye);
+                int newIdx = SpawnTrueEyeAt(spawnPos);
                 if (newIdx >= 0 && newIdx < Main.maxNPCs)
                 {
-                    NPC eye = Main.npc[newIdx];
-                    eye.Center = spawnPos;
-                    eye.velocity = Vector2.Zero;
-                    eye.dontTakeDamage = true;
-                    eye.netUpdate = true;
-
-                    _managedTrueEyes.Add(newIdx);
                     state.CircleTrueEyes.Add(newIdx);
-                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
                 }
             }
         }
@@ -392,7 +411,7 @@ namespace EyeBossPattern_sofa
                 {
                     Vector2 beamVel = inwardDir * 20f;
                     int projIdx = Projectile.NewProjectile(
-                        new EntitySource_DebugCommand(),
+                        Projectile.GetNoneSource(),
                         eye.Center,
                         beamVel,
                         ProjectileID.PhantasmalDeathray,
@@ -413,7 +432,6 @@ namespace EyeBossPattern_sofa
                 }
             }
 
-            // เฟส 3 ไม่อมตะ
             if (boss.dontTakeDamage)
             {
                 boss.dontTakeDamage = false;
@@ -467,8 +485,7 @@ namespace EyeBossPattern_sofa
                         {
                             Vector2 desiredPos = target.Center + new Vector2(0f, -110f);
                             Vector2 toDesired = desiredPos - proj.Center;
-                            proj.velocity = toDesired * 0.14f;
-                            proj.Center += proj.velocity;
+                            proj.Center += toDesired * 0.14f;
                             proj.velocity = Vector2.Zero;
                         }
                         else
@@ -540,18 +557,10 @@ namespace EyeBossPattern_sofa
                 if (validPlayer && !state.PlayerTrueEyes.ContainsKey(pIdx))
                 {
                     Vector2 spawnPos = p.Center + new Vector2(0f, -180f);
-                    int newIdx = NPC.NewNPC(new EntitySource_DebugCommand(), (int)spawnPos.X, (int)spawnPos.Y, NPCID.MoonLordFreeEye);
+                    int newIdx = SpawnTrueEyeAt(spawnPos);
                     if (newIdx >= 0 && newIdx < Main.maxNPCs)
                     {
-                        NPC newEye = Main.npc[newIdx];
-                        newEye.Center = spawnPos;
-                        newEye.velocity = Vector2.Zero;
-                        newEye.dontTakeDamage = true;
-                        newEye.netUpdate = true;
-
-                        _managedTrueEyes.Add(newIdx);
                         state.PlayerTrueEyes[pIdx] = newIdx;
-                        NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
                     }
                 }
             }
@@ -569,7 +578,7 @@ namespace EyeBossPattern_sofa
                 if (eye == null || !eye.active) continue;
 
                 int projIdx = Projectile.NewProjectile(
-                    new EntitySource_DebugCommand(),
+                    Projectile.GetNoneSource(),
                     eye.Center,
                     Vector2.Zero,
                     ProjectileID.PhantasmalSphere,
