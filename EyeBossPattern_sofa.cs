@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Terraria;
+using Terraria.DataStructures;
 using Terraria.ID;
 using TerrariaApi.Server;
 using TShockAPI;
@@ -13,7 +14,7 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 5, 2);
+        public override Version Version => new Version(1, 5, 3);
 
         private const int CircleEyeCount = 10;
         private const float CircleRadius = 380f;
@@ -81,6 +82,7 @@ namespace EyeBossPattern_sofa
         private int SpawnTrueEyeAt(Vector2 worldPos)
         {
             int newIdx = NPC.NewNPC(
+                new EntitySource_SpawnNPC(),
                 (int)worldPos.X,
                 (int)worldPos.Y,
                 NPCID.MoonLordFreeEye,
