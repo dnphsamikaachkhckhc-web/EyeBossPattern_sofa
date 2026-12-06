@@ -14,7 +14,7 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 4, 7);
+        public override Version Version => new Version(1, 4, 8);
 
         private const int CircleEyeCount = 10;
         private const float CircleRadius = 380f;
@@ -99,12 +99,13 @@ namespace EyeBossPattern_sofa
                 return;
             }
 
-            if (args.Npc.type == NPCID.EyeofCthulhu && _bossStates.TryGetValue(args.Npc.whoAmI, out BossState state))
+            // ให้ทุกคนตีได้ดาเมจ 0 เฉพาะตอนที่บอสตาอยู่ในช่วงอมตะ (เฟส 3 ไม่อมตะ)
+            if (args.Npc.type == NPCID.EyeofCthulhu &&
+                _bossStates.TryGetValue(args.Npc.whoAmI, out BossState state) &&
+                state.IsTransforming)
             {
-                if (state.IsTransforming || (state.Phase3Triggered && HasActiveLasers(state)))
-                {
-                    args.Handled = true;
-                }
+                args.Damage = 0;
+                args.Crit = false;
             }
         }
 
@@ -194,6 +195,11 @@ namespace EyeBossPattern_sofa
             {
                 state.Phase3Triggered = true;
                 state.Phase3Timer = 0;
+
+                // เข้าเฟส 3 บอสไม่อมตะ
+                npc.dontTakeDamage = false;
+                npc.netUpdate = true;
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
 
                 TSPlayer.All.SendMessage("YOU SHOULD BURN IN HELL, KID.", new Color(255, 60, 60));
 
@@ -408,10 +414,10 @@ namespace EyeBossPattern_sofa
                 }
             }
 
-            bool laserActive = HasActiveLasers(state);
-            if (boss.dontTakeDamage != laserActive)
+            // เฟส 3 ไม่อมตะ
+            if (boss.dontTakeDamage)
             {
-                boss.dontTakeDamage = laserActive;
+                boss.dontTakeDamage = false;
                 boss.netUpdate = true;
                 NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
             }
@@ -458,7 +464,6 @@ namespace EyeBossPattern_sofa
 
                     if (task.Timer < SphereFollowTicks)
                     {
-                        // ติดตามผู้เล่นก่อนพุ่ง (ลอยตามเหนือตำแหน่งผู้เล่น)
                         if (target != null && target.active && !target.dead)
                         {
                             Vector2 desiredPos = target.Center + new Vector2(0f, -110f);
@@ -477,7 +482,7 @@ namespace EyeBossPattern_sofa
                             NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
                         }
                     }
-                    else // ครบเวลาติดตาม -> พุ่งใส่ผู้เล่นด้วยความเร็วสูงทันที!
+                    else
                     {
                         task.Launched = true;
                         Vector2 targetPos = (target != null && target.active && !target.dead)
