@@ -14,7 +14,7 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override Version Version => new Version(1, 4, 4);
+        public override Version Version => new Version(1, 4, 5);
 
         private const int CircleEyeCount = 10;
         private const float CircleRadius = 380f;      // รัศมีวงกลม True Eye (~23.7 บล็อก)
@@ -59,7 +59,6 @@ namespace EyeBossPattern_sofa
 
         public override void Initialize()
         {
-            ServerApi.Hooks.NpcUpdate.Register(this, OnNpcUpdate);
             ServerApi.Hooks.NpcStrike.Register(this, OnNpcStrike);
             ServerApi.Hooks.NpcKilled.Register(this, OnNpcKilled);
             ServerApi.Hooks.GameUpdate.Register(this, OnGameUpdate);
@@ -69,7 +68,6 @@ namespace EyeBossPattern_sofa
         {
             if (disposing)
             {
-                ServerApi.Hooks.NpcUpdate.Deregister(this, OnNpcUpdate);
                 ServerApi.Hooks.NpcStrike.Deregister(this, OnNpcStrike);
                 ServerApi.Hooks.NpcKilled.Deregister(this, OnNpcKilled);
                 ServerApi.Hooks.GameUpdate.Deregister(this, OnGameUpdate);
@@ -111,39 +109,52 @@ namespace EyeBossPattern_sofa
             }
         }
 
-        private void OnNpcUpdate(NpcUpdateEventArgs args)
+        private void UpdateManagedTrueEyes()
         {
-            NPC npc = args.Npc;
-            if (npc == null) return;
-
-            if (_managedTrueEyes.Contains(npc.whoAmI))
+            List<int> toRemove = new List<int>();
+            foreach (int eyeIdx in _managedTrueEyes)
             {
-                if (!npc.active)
+                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs)
                 {
-                    _managedTrueEyes.Remove(npc.whoAmI);
-                    return;
+                    toRemove.Add(eyeIdx);
+                    continue;
                 }
-                npc.dontTakeDamage = true;
-                npc.velocity = Vector2.Zero;
-                return;
+
+                NPC eye = Main.npc[eyeIdx];
+                if (eye == null || !eye.active)
+                {
+                    toRemove.Add(eyeIdx);
+                    continue;
+                }
+
+                eye.dontTakeDamage = true;
+                eye.velocity = Vector2.Zero;
             }
 
-            if (npc.type != NPCID.EyeofCthulhu) return;
+            foreach (int idx in toRemove)
+            {
+                _managedTrueEyes.Remove(idx);
+            }
+        }
+
+        private void UpdateBoss(NPC npc)
+        {
+            int whoAmI = npc.whoAmI;
 
             if (!npc.active)
             {
-                if (_bossStates.TryGetValue(npc.whoAmI, out BossState deadState))
+                if (_bossStates.TryGetValue(whoAmI, out BossState deadState))
                 {
                     CleanupBossSummons(deadState);
-                    _bossStates.Remove(npc.whoAmI);
+                    _bossStates.Remove(whoAmI);
                 }
                 return;
             }
 
-            if (!_bossStates.TryGetValue(npc.whoAmI, out BossState state))
+            if (!_bossStates.TryGetValue(whoAmI, out BossState state))
             {
                 state = new BossState();
-                _bossStates[npc.whoAmI] = state;
+                _bossStates[whoAmI] = state;
             }
 
             // 1. ตั้ง Max HP เป็น 10429 ตอนเกิดครั้งแรก
@@ -152,7 +163,7 @@ namespace EyeBossPattern_sofa
                 state.MaxHpSet = true;
                 npc.lifeMax = 10429;
                 npc.life = 10429;
-                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, npc.whoAmI);
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
             }
 
             // 2. ช่วงกำลังเข้าเฟส 2 -> อมตะชั่วคราว
@@ -162,7 +173,7 @@ namespace EyeBossPattern_sofa
                 {
                     state.IsTransforming = true;
                     npc.dontTakeDamage = true;
-                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, npc.whoAmI);
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
                 }
             }
             // 3. เข้าเฟส 2 เสร็จสมบูรณ์ -> ปลดอมตะ + ฮีลเต็ม 100% รอบเดียว
@@ -174,7 +185,7 @@ namespace EyeBossPattern_sofa
                 npc.dontTakeDamage = false;
                 npc.lifeMax = 10429;
                 npc.life = npc.lifeMax;
-                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, npc.whoAmI);
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, whoAmI);
 
                 SyncAndPositionTrueEyes(state);
             }
@@ -225,7 +236,6 @@ namespace EyeBossPattern_sofa
 
         private void PositionBossAboveArena(NPC boss, Vector2 arenaCenter)
         {
-            // ให้บอสอยู่ด้านบนจุดศูนย์กลางวงกลม และหันหน้าลงมาจ้องผู้เล่นในวงกลม
             Vector2 desiredBossCenter = arenaCenter + new Vector2(0f, -260f);
             boss.Center = Vector2.Lerp(boss.Center, desiredBossCenter, 0.25f);
             boss.velocity = Vector2.Zero;
@@ -405,7 +415,6 @@ namespace EyeBossPattern_sofa
                 }
             }
 
-            // ผู้เล่นทำดาเมจบอสได้เฉพาะตอนที่เลเซอร์ที่ยิงออกไปแล้วหมดลงทั้งหมด
             bool laserActive = HasActiveLasers(state);
             if (boss.dontTakeDamage != laserActive)
             {
@@ -416,6 +425,17 @@ namespace EyeBossPattern_sofa
 
         private void OnGameUpdate(EventArgs args)
         {
+            UpdateManagedTrueEyes();
+
+            for (int i = 0; i < Main.maxNPCs; i++)
+            {
+                NPC npc = Main.npc[i];
+                if (npc != null && npc.type == NPCID.EyeofCthulhu)
+                {
+                    UpdateBoss(npc);
+                }
+            }
+
             for (int i = _activeSpheres.Count - 1; i >= 0; i--)
             {
                 SphereTask task = _activeSpheres[i];
