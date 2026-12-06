@@ -1,1 +1,595 @@
+using System;
+using System.Collections.Generic;
+using Microsoft.Xna.Framework;
+using Terraria;
+using Terraria.DataStructures;
+using Terraria.ID;
+using TerrariaApi.Server;
+using TShockAPI;
 
+namespace EyeBossPattern_sofa
+{
+    [ApiVersion(2, 1)]
+    public class EyeBossPlugin : TerrariaPlugin
+    {
+        public override string Name => "EyeBossPattern_sofa";
+        public override string Author => "Shokuya";
+        public override Version Version => new Version(1, 4, 4);
+
+        private const int CircleEyeCount = 10;
+        private const float CircleRadius = 380f;      // รัศมีวงกลม True Eye (~23.7 บล็อก)
+        private const float ArenaMaxRadius = 340f;    // ขอบเขตสูงสุดที่ผู้เล่นขยับได้ภายในวงกลมเดียวกัน
+        private const int LaserDurationTicks = 45;    // อายุลำแสงเลเซอร์แต่ละเส้น (ticks)
+
+        private class BossState
+        {
+            public bool MaxHpSet = false;
+            public bool IsTransforming = false;
+            public bool Phase2Completed = false;
+            public int Phase2Timer = 0;
+
+            public bool Phase3Triggered = false;
+            public int Phase3Timer = 0;
+            public float CircleAngleOffset = 0f;
+            public Vector2 ArenaCenter = Vector2.Zero;
+
+            // เก็บ whoAmI ของ True Eye บนหัวผู้เล่น (เฟส 2)
+            public readonly Dictionary<int, int> PlayerTrueEyes = new Dictionary<int, int>();
+
+            // เก็บ whoAmI ของ True Eye วงกลมเฟส 3
+            public readonly List<int> CircleTrueEyes = new List<int>();
+
+            // เก็บ whoAmI ของลำแสงเลเซอร์ที่ยิงออกไปแล้ว เพื่อเช็กว่าเลเซอร์หมดหรือยัง
+            public readonly List<int> ActiveLasers = new List<int>();
+        }
+
+        private class SphereTask
+        {
+            public int ProjIndex;
+            public int TargetPlayerIndex;
+            public int Timer;
+            public bool Launched;
+        }
+
+        private readonly Dictionary<int, BossState> _bossStates = new Dictionary<int, BossState>();
+        private readonly HashSet<int> _managedTrueEyes = new HashSet<int>();
+        private readonly List<SphereTask> _activeSpheres = new List<SphereTask>();
+
+        public EyeBossPlugin(Main game) : base(game) { }
+
+        public override void Initialize()
+        {
+            ServerApi.Hooks.NpcUpdate.Register(this, OnNpcUpdate);
+            ServerApi.Hooks.NpcStrike.Register(this, OnNpcStrike);
+            ServerApi.Hooks.NpcKilled.Register(this, OnNpcKilled);
+            ServerApi.Hooks.GameUpdate.Register(this, OnGameUpdate);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                ServerApi.Hooks.NpcUpdate.Deregister(this, OnNpcUpdate);
+                ServerApi.Hooks.NpcStrike.Deregister(this, OnNpcStrike);
+                ServerApi.Hooks.NpcKilled.Deregister(this, OnNpcKilled);
+                ServerApi.Hooks.GameUpdate.Deregister(this, OnGameUpdate);
+            }
+            base.Dispose(disposing);
+        }
+
+        private void OnNpcKilled(NpcKilledEventArgs args)
+        {
+            if (args.npc == null) return;
+
+            if (args.npc.type == NPCID.EyeofCthulhu && _bossStates.TryGetValue(args.npc.whoAmI, out BossState state))
+            {
+                CleanupBossSummons(state);
+                _bossStates.Remove(args.npc.whoAmI);
+            }
+            else
+            {
+                _managedTrueEyes.Remove(args.npc.whoAmI);
+            }
+        }
+
+        private void OnNpcStrike(NpcStrikeEventArgs args)
+        {
+            if (args.Npc == null || !args.Npc.active) return;
+
+            if (_managedTrueEyes.Contains(args.Npc.whoAmI))
+            {
+                args.Handled = true;
+                return;
+            }
+
+            if (args.Npc.type == NPCID.EyeofCthulhu && _bossStates.TryGetValue(args.Npc.whoAmI, out BossState state))
+            {
+                if (state.IsTransforming || (state.Phase3Triggered && HasActiveLasers(state)))
+                {
+                    args.Handled = true;
+                }
+            }
+        }
+
+        private void OnNpcUpdate(NpcUpdateEventArgs args)
+        {
+            NPC npc = args.Npc;
+            if (npc == null) return;
+
+            if (_managedTrueEyes.Contains(npc.whoAmI))
+            {
+                if (!npc.active)
+                {
+                    _managedTrueEyes.Remove(npc.whoAmI);
+                    return;
+                }
+                npc.dontTakeDamage = true;
+                npc.velocity = Vector2.Zero;
+                return;
+            }
+
+            if (npc.type != NPCID.EyeofCthulhu) return;
+
+            if (!npc.active)
+            {
+                if (_bossStates.TryGetValue(npc.whoAmI, out BossState deadState))
+                {
+                    CleanupBossSummons(deadState);
+                    _bossStates.Remove(npc.whoAmI);
+                }
+                return;
+            }
+
+            if (!_bossStates.TryGetValue(npc.whoAmI, out BossState state))
+            {
+                state = new BossState();
+                _bossStates[npc.whoAmI] = state;
+            }
+
+            // 1. ตั้ง Max HP เป็น 10429 ตอนเกิดครั้งแรก
+            if (!state.MaxHpSet)
+            {
+                state.MaxHpSet = true;
+                npc.lifeMax = 10429;
+                npc.life = 10429;
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, npc.whoAmI);
+            }
+
+            // 2. ช่วงกำลังเข้าเฟส 2 -> อมตะชั่วคราว
+            if (!state.Phase2Completed && (npc.ai[0] == 1f || npc.ai[0] == 2f))
+            {
+                if (!state.IsTransforming)
+                {
+                    state.IsTransforming = true;
+                    npc.dontTakeDamage = true;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, npc.whoAmI);
+                }
+            }
+            // 3. เข้าเฟส 2 เสร็จสมบูรณ์ -> ปลดอมตะ + ฮีลเต็ม 100% รอบเดียว
+            else if (!state.Phase2Completed && npc.ai[0] >= 3f)
+            {
+                state.IsTransforming = false;
+                state.Phase2Completed = true;
+
+                npc.dontTakeDamage = false;
+                npc.lifeMax = 10429;
+                npc.life = npc.lifeMax;
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, npc.whoAmI);
+
+                SyncAndPositionTrueEyes(state);
+            }
+
+            // 4. ตรวจเงื่อนไขเข้าสู่เฟส 3 เมื่อเลือดเหลือ <= 10%
+            if (!state.Phase3Triggered && npc.life <= npc.lifeMax / 10)
+            {
+                state.Phase3Triggered = true;
+                state.Phase3Timer = 0;
+
+                TSPlayer.All.SendMessage("YOU SHOULD BURN IN HELL, KID.", new Color(255, 60, 60));
+
+                // ลบลูกตาบนหัวผู้เล่นของเฟส 2 เพื่อเปลี่ยนเป็นวงกลมเฟส 3
+                CleanupPlayerTrueEyes(state);
+
+                // กำหนดจุดศูนย์กลางวงกลมเดียวให้ทุกคนอยู่รวมกัน
+                Player anchorPlayer = GetFocusPlayer(npc.Center);
+                state.ArenaCenter = (anchorPlayer != null) ? anchorPlayer.Center : npc.Center;
+
+                // ดึงผู้เล่นทุกคนเข้ามารวมในวงกลมเดียวกันทันที
+                PullAndTrapPlayersInCircle(state.ArenaCenter);
+
+                // จัดตำแหน่งบอสให้อยู่ด้านบนจ้องผู้เล่นในวงกลม
+                PositionBossAboveArena(npc, state.ArenaCenter);
+
+                // เสก True Eye เรียงเป็นวงกลมรอบลานประลองเดียวกัน
+                SpawnCircleTrueEyes(state);
+            }
+
+            // 5. ทำงานตามเฟส
+            if (state.Phase3Triggered)
+            {
+                PositionBossAboveArena(npc, state.ArenaCenter);
+                PullAndTrapPlayersInCircle(state.ArenaCenter);
+                UpdatePhase3CircleAndLasers(npc, state);
+            }
+            else if (state.Phase2Completed)
+            {
+                state.Phase2Timer++;
+                SyncAndPositionTrueEyes(state);
+
+                if (state.Phase2Timer % 600 == 0)
+                {
+                    SpawnSpheresFromTrueEyes(state);
+                }
+            }
+        }
+
+        private void PositionBossAboveArena(NPC boss, Vector2 arenaCenter)
+        {
+            // ให้บอสอยู่ด้านบนจุดศูนย์กลางวงกลม และหันหน้าลงมาจ้องผู้เล่นในวงกลม
+            Vector2 desiredBossCenter = arenaCenter + new Vector2(0f, -260f);
+            boss.Center = Vector2.Lerp(boss.Center, desiredBossCenter, 0.25f);
+            boss.velocity = Vector2.Zero;
+
+            Vector2 toArena = arenaCenter - boss.Center;
+            boss.rotation = toArena.ToRotation() - MathHelper.PiOver2;
+            boss.direction = (arenaCenter.X >= boss.Center.X) ? 1 : -1;
+
+            NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+        }
+
+        private Player GetFocusPlayer(Vector2 fromPos)
+        {
+            Player nearest = null;
+            float bestDistSq = float.MaxValue;
+
+            for (int i = 0; i < Main.maxPlayers; i++)
+            {
+                Player p = Main.player[i];
+                if (p != null && p.active && !p.dead)
+                {
+                    float distSq = Vector2.DistanceSquared(fromPos, p.Center);
+                    if (distSq < bestDistSq)
+                    {
+                        bestDistSq = distSq;
+                        nearest = p;
+                    }
+                }
+            }
+            return nearest;
+        }
+
+        private void PullAndTrapPlayersInCircle(Vector2 center)
+        {
+            for (int i = 0; i < Main.maxPlayers; i++)
+            {
+                Player p = Main.player[i];
+                if (p == null || !p.active || p.dead) continue;
+
+                Vector2 offset = p.Center - center;
+                float dist = offset.Length();
+
+                if (dist > ArenaMaxRadius)
+                {
+                    Vector2 dir = (dist > 0.001f) ? (offset / dist) : Vector2.UnitY;
+                    Vector2 clampedCenter = center + dir * ArenaMaxRadius;
+
+                    p.Center = clampedCenter;
+                    p.velocity = Vector2.Zero;
+                    p.fallStart = (int)(p.position.Y / 16f);
+
+                    TSPlayer tsPlayer = TShock.Players[i];
+                    if (tsPlayer != null && tsPlayer.Active)
+                    {
+                        tsPlayer.Teleport(p.position.X, p.position.Y, 1);
+                    }
+                }
+            }
+        }
+
+        private bool HasActiveLasers(BossState state)
+        {
+            for (int i = state.ActiveLasers.Count - 1; i >= 0; i--)
+            {
+                int projIdx = state.ActiveLasers[i];
+                if (projIdx < 0 || projIdx >= Main.maxProjectiles)
+                {
+                    state.ActiveLasers.RemoveAt(i);
+                    continue;
+                }
+
+                Projectile proj = Main.projectile[projIdx];
+                if (proj == null || !proj.active || proj.type != ProjectileID.PhantasmalDeathray || proj.timeLeft <= 0)
+                {
+                    state.ActiveLasers.RemoveAt(i);
+                }
+            }
+
+            return state.ActiveLasers.Count > 0;
+        }
+
+        private void SpawnCircleTrueEyes(BossState state)
+        {
+            state.CircleTrueEyes.Clear();
+
+            for (int i = 0; i < CircleEyeCount; i++)
+            {
+                float angle = (MathHelper.TwoPi / CircleEyeCount) * i;
+                Vector2 offset = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle)) * CircleRadius;
+                Vector2 spawnPos = state.ArenaCenter + offset;
+
+                int newIdx = NPC.NewNPC(new EntitySource_DebugCommand(), (int)spawnPos.X, (int)spawnPos.Y, NPCID.MoonLordFreeEye);
+                if (newIdx >= 0 && newIdx < Main.maxNPCs)
+                {
+                    NPC eye = Main.npc[newIdx];
+                    eye.Center = spawnPos;
+                    eye.velocity = Vector2.Zero;
+                    eye.dontTakeDamage = true;
+                    eye.netUpdate = true;
+
+                    _managedTrueEyes.Add(newIdx);
+                    state.CircleTrueEyes.Add(newIdx);
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
+                }
+            }
+        }
+
+        private void UpdatePhase3CircleAndLasers(NPC boss, BossState state)
+        {
+            state.Phase3Timer++;
+            state.CircleAngleOffset += 0.015f;
+
+            for (int i = state.CircleTrueEyes.Count - 1; i >= 0; i--)
+            {
+                int eyeIdx = state.CircleTrueEyes[i];
+                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs || !Main.npc[eyeIdx].active || Main.npc[eyeIdx].type != NPCID.MoonLordFreeEye)
+                {
+                    _managedTrueEyes.Remove(eyeIdx);
+                    state.CircleTrueEyes.RemoveAt(i);
+                }
+            }
+
+            if (state.CircleTrueEyes.Count == 0)
+            {
+                SpawnCircleTrueEyes(state);
+            }
+
+            int count = state.CircleTrueEyes.Count;
+
+            int sweepInterval = 180;
+            int stepDelay = 6;
+            int activeShooterIndex = -1;
+
+            int cyclePos = state.Phase3Timer % sweepInterval;
+            if (cyclePos < count * stepDelay && cyclePos % stepDelay == 0)
+            {
+                activeShooterIndex = cyclePos / stepDelay;
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                int eyeIdx = state.CircleTrueEyes[i];
+                NPC eye = Main.npc[eyeIdx];
+
+                float angle = state.CircleAngleOffset + (MathHelper.TwoPi / count) * i;
+                Vector2 outwardDir = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle));
+                Vector2 inwardDir = -outwardDir;
+
+                eye.Center = state.ArenaCenter + outwardDir * CircleRadius;
+                eye.velocity = Vector2.Zero;
+                eye.dontTakeDamage = true;
+                eye.rotation = inwardDir.ToRotation();
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eyeIdx);
+
+                if (i == activeShooterIndex)
+                {
+                    Vector2 beamVel = inwardDir * 20f;
+                    int projIdx = Projectile.NewProjectile(
+                        new EntitySource_DebugCommand(),
+                        eye.Center,
+                        beamVel,
+                        ProjectileID.PhantasmalDeathray,
+                        60,
+                        2f,
+                        Main.myPlayer
+                    );
+
+                    if (projIdx >= 0 && projIdx < Main.maxProjectiles)
+                    {
+                        Projectile proj = Main.projectile[projIdx];
+                        proj.friendly = false;
+                        proj.hostile = true;
+                        proj.timeLeft = LaserDurationTicks;
+                        state.ActiveLasers.Add(projIdx);
+                        NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, projIdx);
+                    }
+                }
+            }
+
+            // ผู้เล่นทำดาเมจบอสได้เฉพาะตอนที่เลเซอร์ที่ยิงออกไปแล้วหมดลงทั้งหมด
+            bool laserActive = HasActiveLasers(state);
+            if (boss.dontTakeDamage != laserActive)
+            {
+                boss.dontTakeDamage = laserActive;
+                NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, boss.whoAmI);
+            }
+        }
+
+        private void OnGameUpdate(EventArgs args)
+        {
+            for (int i = _activeSpheres.Count - 1; i >= 0; i--)
+            {
+                SphereTask task = _activeSpheres[i];
+                if (task.ProjIndex < 0 || task.ProjIndex >= Main.maxProjectiles)
+                {
+                    _activeSpheres.RemoveAt(i);
+                    continue;
+                }
+
+                Projectile proj = Main.projectile[task.ProjIndex];
+                if (proj == null || !proj.active || proj.type != ProjectileID.PhantasmalSphere)
+                {
+                    _activeSpheres.RemoveAt(i);
+                    continue;
+                }
+
+                task.Timer++;
+
+                if (!task.Launched)
+                {
+                    proj.velocity = Vector2.Zero;
+                    proj.timeLeft = 360;
+
+                    if (task.Timer >= 180)
+                    {
+                        task.Launched = true;
+                        Vector2 targetPos = proj.Center + new Vector2(0f, 300f);
+
+                        if (task.TargetPlayerIndex >= 0 && task.TargetPlayerIndex < Main.maxPlayers)
+                        {
+                            Player target = Main.player[task.TargetPlayerIndex];
+                            if (target != null && target.active && !target.dead)
+                            {
+                                targetPos = target.Center;
+                            }
+                        }
+
+                        Vector2 dir = targetPos - proj.Center;
+                        if (dir.LengthSquared() < 0.001f)
+                        {
+                            dir = Vector2.UnitY;
+                        }
+                        else
+                        {
+                            dir.Normalize();
+                        }
+
+                        proj.velocity = dir * 16f;
+                        NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, proj.whoAmI);
+                        _activeSpheres.RemoveAt(i);
+                    }
+                }
+            }
+        }
+
+        private void SyncAndPositionTrueEyes(BossState state)
+        {
+            for (int pIdx = 0; pIdx < Main.maxPlayers; pIdx++)
+            {
+                Player p = Main.player[pIdx];
+                bool validPlayer = (p != null && p.active && !p.dead);
+
+                if (state.PlayerTrueEyes.TryGetValue(pIdx, out int eyeIdx))
+                {
+                    NPC eye = (eyeIdx >= 0 && eyeIdx < Main.maxNPCs) ? Main.npc[eyeIdx] : null;
+                    if (!validPlayer || eye == null || !eye.active || eye.type != NPCID.MoonLordFreeEye)
+                    {
+                        if (eye != null && eye.active && _managedTrueEyes.Contains(eye.whoAmI))
+                        {
+                            eye.active = false;
+                            NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eye.whoAmI);
+                        }
+                        if (eyeIdx >= 0) _managedTrueEyes.Remove(eyeIdx);
+                        state.PlayerTrueEyes.Remove(pIdx);
+                    }
+                    else
+                    {
+                        eye.Center = p.Center + new Vector2(0f, -180f);
+                        eye.velocity = Vector2.Zero;
+                        eye.dontTakeDamage = true;
+                        NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eye.whoAmI);
+                    }
+                }
+
+                if (validPlayer && !state.PlayerTrueEyes.ContainsKey(pIdx))
+                {
+                    Vector2 spawnPos = p.Center + new Vector2(0f, -180f);
+                    int newIdx = NPC.NewNPC(new EntitySource_DebugCommand(), (int)spawnPos.X, (int)spawnPos.Y, NPCID.MoonLordFreeEye);
+                    if (newIdx >= 0 && newIdx < Main.maxNPCs)
+                    {
+                        NPC newEye = Main.npc[newIdx];
+                        newEye.Center = spawnPos;
+                        newEye.velocity = Vector2.Zero;
+                        newEye.dontTakeDamage = true;
+                        newEye.netUpdate = true;
+
+                        _managedTrueEyes.Add(newIdx);
+                        state.PlayerTrueEyes[pIdx] = newIdx;
+                        NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, newIdx);
+                    }
+                }
+            }
+        }
+
+        private void SpawnSpheresFromTrueEyes(BossState state)
+        {
+            foreach (var kvp in state.PlayerTrueEyes)
+            {
+                int pIdx = kvp.Key;
+                int eyeIdx = kvp.Value;
+
+                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs) continue;
+                NPC eye = Main.npc[eyeIdx];
+                if (eye == null || !eye.active) continue;
+
+                int projIdx = Projectile.NewProjectile(
+                    new EntitySource_DebugCommand(),
+                    eye.Center,
+                    Vector2.Zero,
+                    ProjectileID.PhantasmalSphere,
+                    45,
+                    2f,
+                    Main.myPlayer
+                );
+
+                if (projIdx >= 0 && projIdx < Main.maxProjectiles)
+                {
+                    Projectile proj = Main.projectile[projIdx];
+                    proj.friendly = false;
+                    proj.hostile = true;
+                    proj.timeLeft = 360;
+                    NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, projIdx);
+
+                    _activeSpheres.Add(new SphereTask
+                    {
+                        ProjIndex = projIdx,
+                        TargetPlayerIndex = pIdx,
+                        Timer = 0,
+                        Launched = false
+                    });
+                }
+            }
+        }
+
+        private void CleanupPlayerTrueEyes(BossState state)
+        {
+            foreach (var kvp in state.PlayerTrueEyes)
+            {
+                int eyeIdx = kvp.Value;
+                _managedTrueEyes.Remove(eyeIdx);
+                if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
+                {
+                    Main.npc[eyeIdx].active = false;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eyeIdx);
+                }
+            }
+            state.PlayerTrueEyes.Clear();
+        }
+
+        private void CleanupBossSummons(BossState state)
+        {
+            CleanupPlayerTrueEyes(state);
+
+            foreach (int eyeIdx in state.CircleTrueEyes)
+            {
+                _managedTrueEyes.Remove(eyeIdx);
+                if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
+                {
+                    Main.npc[eyeIdx].active = false;
+                    NetMessage.SendData((int)PacketTypes.NpcUpdate, -1, -1, null, eyeIdx);
+                }
+            }
+            state.CircleTrueEyes.Clear();
+            state.ActiveLasers.Clear();
+        }
+    }
+}
