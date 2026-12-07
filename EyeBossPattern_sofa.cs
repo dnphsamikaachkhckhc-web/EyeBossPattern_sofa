@@ -13,6 +13,13 @@ namespace EyeBossPattern_sofa
     {
     }
 
+    internal sealed class SphereRuntimeState
+    {
+        public int ElapsedTicks { get; set; }
+        public bool HasDashed { get; set; }
+        public Vector2 DashDirection { get; set; }
+    }
+
     internal sealed class EyeBossFightState
     {
         public int BossIndex { get; set; }
@@ -22,14 +29,7 @@ namespace EyeBossPattern_sofa
 
         public int SphereSpawnTimerTicks { get; set; }
         public readonly Dictionary<int, int> PlayerTrueEyes = new Dictionary<int, int>(); // playerIndex -> npcIndex
-        public readonly Dictionary<int, int> ActiveSpheres = new Dictionary<int, int>(); // projIndex -> lifeTicks
-
-        public bool Phase3Started { get; set; }
-        public int Phase3TimerTicks { get; set; }
-        public Vector2 ArenaCenter { get; set; }
-        public bool ArenaLockedOnce { get; set; }
-        public readonly List<int> CircleTrueEyes = new List<int>();
-        public readonly List<int> ActiveLasers = new List<int>();
+        public readonly Dictionary<int, SphereRuntimeState> ActiveSpheres = new Dictionary<int, SphereRuntimeState>(); // projIndex -> state
     }
 
     [ApiVersion(2, 1)]
@@ -37,18 +37,16 @@ namespace EyeBossPattern_sofa
     {
         public override string Name => "EyeBossPattern_sofa";
         public override string Author => "Shokuya";
-        public override string Description => "Eye of Cthulhu custom Phase 2 & Phase 3 pattern with synced hitboxes, True Eyes, tracking Phantasmal Spheres, and Sans-style laser circle.";
-        public override Version Version => new Version(2, 5, 2);
+        public override string Description => "Eye of Cthulhu custom Phase 2 pattern with synced hitboxes, True Eyes, and dodgeable Phantasmal Spheres.";
+        public override Version Version => new Version(2, 6, 1);
 
         private const int TargetMaxHp = 10429;
         private const int TransformInvulnTicks = 180; // 3 วินาที
         private const int SphereIntervalTicks = 600;   // ทุก 10 วินาที
-        private const int SphereTrackTicks = 180;      // ไล่ตามและพุ่งภายใน 3 วินาที
-        private const int Phase3DurationTicks = 420;   // 7 วินาที (รวมเวลาชาร์จและยิงเลเซอร์)
-        private const int Phase3LaserStartTick = 120;  // เริ่มยิงเลเซอร์หลังเข้าเฟส 2 วินาที
-        private const int CircleEyeCount = 6;
-        private const float CircleRadius = 340f;
-        private const float ArenaLimitRadius = 260f;
+        private const int SphereTrackTicks = 210;      // รวมเวลาลอยเหนือหัวและพุ่ง (3.5 วินาที)
+        private const int SphereHoverTicks = 120;      // 2 วินาทีแรกที่ลอยอยู่เหนือหัวผู้เล่น
+        private const float SphereAboveHeadOffsetY = -150f;
+        private const float SphereDashSpeed = 10.5f;     // ความเร็วพุ่งพอให้ผู้เล่นรองเท้าวิ่งหลบได้
 
         private readonly Dictionary<int, EyeBossFightState> _activeFights = new Dictionary<int, EyeBossFightState>();
         private int _syncTickCounter = 0;
@@ -101,7 +99,6 @@ namespace EyeBossPattern_sofa
         {
             if (args.Npc == null || !args.Npc.active) return;
 
-            // ป้องกันการตีลูกตา True Eye ให้ตายก่อนบอส
             if (args.Npc.type == NPCID.MoonLordFreeEye)
             {
                 args.Damage = 0;
@@ -117,9 +114,7 @@ namespace EyeBossPattern_sofa
                 state = _activeFights[args.Npc.whoAmI];
             }
 
-            // ตีได้ดาเมจ 0 ตอนที่บอสอมตะ หรือตอนเฟส 3 ที่ยังมีเลเซอร์ค้างอยู่
-            bool hasLaser = HasAnyActiveLaser(state);
-            if (state.IsTransforming || (state.Phase3Started && hasLaser))
+            if (state.IsTransforming)
             {
                 args.Damage = 0;
                 args.Handled = true;
@@ -157,7 +152,6 @@ namespace EyeBossPattern_sofa
 
                 NPC boss = Main.npc[bossIdx];
 
-                // ตรวจจับเข้าเฟส 2
                 if (!state.Phase2Started && (boss.life <= boss.lifeMax / 2 || boss.ai[0] >= 1f))
                 {
                     state.Phase2Started = true;
@@ -168,7 +162,6 @@ namespace EyeBossPattern_sofa
                     SyncNpcExact(boss);
                 }
 
-                // ช่วงแปลงร่างเฟส 2: อมตะ + ฮีลเต็ม 100%
                 if (state.IsTransforming)
                 {
                     state.TransformTimerTicks--;
@@ -187,17 +180,7 @@ namespace EyeBossPattern_sofa
                     continue;
                 }
 
-                // ตรวจจับเข้าเฟส 3 (เลือดเหลือ <= 10%)
-                if (state.Phase2Started && !state.Phase3Started && boss.life <= (int)(boss.lifeMax * 0.10f))
-                {
-                    StartPhase3(boss, state);
-                }
-
-                if (state.Phase3Started)
-                {
-                    UpdatePhase3(boss, state, shouldSyncPositions);
-                }
-                else if (state.Phase2Started)
+                if (state.Phase2Started)
                 {
                     UpdatePhase2TrueEyesAndSpheres(boss, state, shouldSyncPositions);
                 }
@@ -232,7 +215,7 @@ namespace EyeBossPattern_sofa
                 if (eyeIdx >= 0 && eyeIdx < Main.maxNPCs && Main.npc[eyeIdx].active)
                 {
                     NPC eye = Main.npc[eyeIdx];
-                    Vector2 targetHover = player.TPlayer.Center + new Vector2(0f, -150f);
+                    Vector2 targetHover = player.TPlayer.Center + new Vector2(0f, SphereAboveHeadOffsetY);
 
                     eye.Center = Vector2.Lerp(eye.Center, targetHover, 0.25f);
                     eye.velocity = Vector2.Zero;
@@ -257,12 +240,12 @@ namespace EyeBossPattern_sofa
                 }
             }
 
-            // อัปเดตลูกบอล Phantasmal Sphere ให้ติดตามและพุ่งเข้าหาผู้เล่นด้วยความเร็วสูงภายใน 3 วินาที
             var expiredSpheres = new List<int>();
-            foreach (var kv in new Dictionary<int, int>(state.ActiveSpheres))
+            foreach (var kv in new Dictionary<int, SphereRuntimeState>(state.ActiveSpheres))
             {
                 int projIdx = kv.Key;
-                int elapsed = kv.Value + 1;
+                SphereRuntimeState sphereState = kv.Value;
+                sphereState.ElapsedTicks++;
 
                 if (projIdx < 0 || projIdx >= Main.maxProjectiles || !Main.projectile[projIdx].active)
                 {
@@ -271,9 +254,8 @@ namespace EyeBossPattern_sofa
                 }
 
                 Projectile proj = Main.projectile[projIdx];
-                state.ActiveSpheres[projIdx] = elapsed;
 
-                if (elapsed >= SphereTrackTicks)
+                if (sphereState.ElapsedTicks >= SphereTrackTicks)
                 {
                     proj.Kill();
                     expiredSpheres.Add(projIdx);
@@ -281,20 +263,22 @@ namespace EyeBossPattern_sofa
                 }
 
                 Player nearest = FindNearestAlivePlayer(proj.Center);
-                if (nearest != null)
+                if (sphereState.ElapsedTicks < SphereHoverTicks)
                 {
-                    Vector2 toPlayer = nearest.Center - proj.Center;
-                    if (toPlayer != Vector2.Zero)
+                    if (nearest != null)
                     {
-                        toPlayer.Normalize();
-                        if (elapsed < 120)
+                        Vector2 aboveHead = nearest.Center + new Vector2(0f, SphereAboveHeadOffsetY);
+                        Vector2 toAboveHead = aboveHead - proj.Center;
+                        float dist = toAboveHead.Length();
+                        if (dist > 4f)
                         {
-                            proj.velocity = Vector2.Lerp(proj.velocity, toPlayer * 6f, 0.12f);
+                            Vector2 dirAbove = toAboveHead / dist;
+                            float hoverSpeed = Math.Min(dist * 0.2f, 12f);
+                            proj.velocity = Vector2.Lerp(proj.velocity, dirAbove * hoverSpeed, 0.25f);
                         }
                         else
                         {
-                            // พุ่งด้วยความเร็วสูงในช่วงท้ายก่อนครบ 3 วินาที
-                            proj.velocity = toPlayer * 28f;
+                            proj.velocity = Vector2.Zero;
                         }
 
                         if (shouldSync)
@@ -303,158 +287,30 @@ namespace EyeBossPattern_sofa
                         }
                     }
                 }
+                else
+                {
+                    if (!sphereState.HasDashed)
+                    {
+                        sphereState.HasDashed = true;
+                        Vector2 targetPos = nearest != null ? nearest.Center : (proj.Center + new Vector2(0f, 200f));
+                        Vector2 dir = targetPos - proj.Center;
+                        if (dir == Vector2.Zero) dir = Vector2.UnitY;
+                        dir.Normalize();
+                        sphereState.DashDirection = dir;
+                    }
+
+                    proj.velocity = sphereState.DashDirection * SphereDashSpeed;
+                    if (shouldSync)
+                    {
+                        NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, projIdx);
+                    }
+                }
             }
 
             foreach (int p in expiredSpheres)
             {
                 state.ActiveSpheres.Remove(p);
             }
-        }
-
-        private void StartPhase3(NPC boss, EyeBossFightState state)
-        {
-            state.Phase3Started = true;
-            state.Phase3TimerTicks = 0;
-            state.ArenaLockedOnce = false;
-
-            foreach (int eyeIdx in state.PlayerTrueEyes.Values)
-            {
-                DespawnNpcSafely(eyeIdx);
-            }
-            state.PlayerTrueEyes.Clear();
-
-            Player anchorPlayer = FindNearestAlivePlayer(boss.Center);
-            state.ArenaCenter = anchorPlayer != null ? anchorPlayer.Center : boss.Center;
-
-            TShock.Utils.Broadcast("You cannot escape my sight now...", Color.Crimson);
-
-            // ดึงผู้เล่นทุกคนเข้ามารวมในวงกลมเดียวกัน
-            for (int i = 0; i < TShock.Players.Length; i++)
-            {
-                TSPlayer p = TShock.Players[i];
-                if (p != null && p.Active && !p.Dead && p.TPlayer != null)
-                {
-                    p.TPlayer.velocity = Vector2.Zero;
-                    p.Teleport(state.ArenaCenter.X, state.ArenaCenter.Y);
-                }
-            }
-
-            for (int i = 0; i < CircleEyeCount; i++)
-            {
-                float angle = MathHelper.TwoPi * i / CircleEyeCount;
-                Vector2 spawnPos = state.ArenaCenter + new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle)) * CircleRadius;
-                int idx = SpawnTrueEyeAt(spawnPos);
-                if (idx >= 0)
-                {
-                    state.CircleTrueEyes.Add(idx);
-                }
-            }
-        }
-
-        private void UpdatePhase3(NPC boss, EyeBossFightState state, bool shouldSync)
-        {
-            state.Phase3TimerTicks++;
-
-            // บอสลอยอยู่ด้านบนจ้องผู้เล่นในวงกลม
-            boss.aiStyle = -1;
-            boss.velocity = Vector2.Zero;
-            Vector2 watchPos = state.ArenaCenter + new Vector2(0f, -340f);
-            boss.Center = Vector2.Lerp(boss.Center, watchPos, 0.25f);
-
-            Player focusPlayer = FindNearestAlivePlayer(state.ArenaCenter);
-            Vector2 lookTarget = focusPlayer != null ? focusPlayer.Center : state.ArenaCenter;
-            Vector2 lookDir = lookTarget - boss.Center;
-            if (lookDir != Vector2.Zero)
-            {
-                boss.rotation = (float)Math.Atan2(lookDir.Y, lookDir.X) - MathHelper.PiOver2;
-            }
-
-            // ขังผู้เล่นให้อยู่ในวงกลมเดียวกัน
-            for (int i = 0; i < TShock.Players.Length; i++)
-            {
-                TSPlayer p = TShock.Players[i];
-                if (p == null || !p.Active || p.Dead || p.TPlayer == null) continue;
-
-                Vector2 offset = p.TPlayer.Center - state.ArenaCenter;
-                float dist = offset.Length();
-                if (dist > ArenaLimitRadius && dist > 0.01f)
-                {
-                    Vector2 clampedPos = state.ArenaCenter + (offset / dist) * ArenaLimitRadius;
-                    p.TPlayer.Center = clampedPos;
-                    p.TPlayer.velocity = Vector2.Zero;
-                    NetMessage.SendData((int)PacketTypes.PlayerUpdate, -1, -1, null, p.Index);
-                }
-            }
-
-            for (int i = 0; i < state.CircleTrueEyes.Count; i++)
-            {
-                int eyeIdx = state.CircleTrueEyes[i];
-                if (eyeIdx < 0 || eyeIdx >= Main.maxNPCs || !Main.npc[eyeIdx].active) continue;
-
-                NPC eye = Main.npc[eyeIdx];
-                float baseAngle = (MathHelper.TwoPi * i / CircleEyeCount) + (state.Phase3TimerTicks * 0.015f);
-                Vector2 targetPos = state.ArenaCenter + new Vector2((float)Math.Cos(baseAngle), (float)Math.Sin(baseAngle)) * CircleRadius;
-
-                eye.Center = targetPos;
-                eye.velocity = Vector2.Zero;
-                eye.aiStyle = -1;
-                eye.dontTakeDamage = true;
-
-                Vector2 aimDir = state.ArenaCenter - eye.Center;
-                if (aimDir != Vector2.Zero)
-                {
-                    eye.rotation = (float)Math.Atan2(aimDir.Y, aimDir.X) - MathHelper.PiOver2;
-                }
-
-                if (shouldSync) SyncNpcExact(eye);
-
-                if (state.Phase3TimerTicks >= Phase3LaserStartTick &&
-                    state.Phase3TimerTicks < Phase3DurationTicks - 30 &&
-                    state.Phase3TimerTicks % 18 == 0)
-                {
-                    FireSyncedLaser(eye.Center, aimDir, state);
-                }
-            }
-
-            // ผู้เล่นทำดาเมจบอสได้เฉพาะตอนที่ไม่มีเลเซอร์ค้างอยู่
-            bool hasActiveLaser = HasAnyActiveLaser(state);
-            boss.dontTakeDamage = hasActiveLaser;
-            if (shouldSync) SyncNpcExact(boss);
-
-            if (state.Phase3TimerTicks >= Phase3DurationTicks && !hasActiveLaser)
-            {
-                state.Phase3Started = false;
-                boss.dontTakeDamage = false;
-                boss.aiStyle = 4;
-                SyncNpcExact(boss);
-
-                foreach (int eyeIdx in state.CircleTrueEyes)
-                {
-                    DespawnNpcSafely(eyeIdx);
-                }
-                state.CircleTrueEyes.Clear();
-                state.ActiveLasers.Clear();
-            }
-        }
-
-        private bool HasAnyActiveLaser(EyeBossFightState state)
-        {
-            for (int i = state.ActiveLasers.Count - 1; i >= 0; i--)
-            {
-                int projIdx = state.ActiveLasers[i];
-                if (projIdx < 0 || projIdx >= Main.maxProjectiles)
-                {
-                    state.ActiveLasers.RemoveAt(i);
-                    continue;
-                }
-
-                Projectile p = Main.projectile[projIdx];
-                if (p == null || !p.active || p.timeLeft <= 0)
-                {
-                    state.ActiveLasers.RemoveAt(i);
-                }
-            }
-            return state.ActiveLasers.Count > 0;
         }
 
         private Player FindNearestAlivePlayer(Vector2 origin)
@@ -488,7 +344,7 @@ namespace EyeBossPattern_sofa
                 }
             }
 
-            int spawned = SpawnTrueEyeAt(playerCenter + new Vector2(0f, -150f));
+            int spawned = SpawnTrueEyeAt(playerCenter + new Vector2(0f, SphereAboveHeadOffsetY));
             if (spawned >= 0)
             {
                 state.PlayerTrueEyes[playerIndex] = spawned;
@@ -522,18 +378,19 @@ namespace EyeBossPattern_sofa
 
         private void SpawnTrackingSphere(Vector2 originCenter, Vector2 targetCenter, EyeBossFightState state)
         {
-            Vector2 dir = targetCenter - originCenter;
+            Vector2 aboveHead = targetCenter + new Vector2(0f, SphereAboveHeadOffsetY);
+            Vector2 dir = aboveHead - originCenter;
             if (dir == Vector2.Zero) dir = Vector2.UnitY;
             dir.Normalize();
 
             int projIdx = Projectile.NewProjectile(
                 new BossMiscEntitySource(),
                 originCenter,
-                dir * 6f,
+                dir * 3f,
                 ProjectileID.PhantasmalSphere,
                 35,
                 1f,
-                Main.myPlayer
+                255
             );
 
             if (projIdx >= 0 && projIdx < Main.maxProjectiles)
@@ -541,32 +398,7 @@ namespace EyeBossPattern_sofa
                 Main.projectile[projIdx].hostile = true;
                 Main.projectile[projIdx].friendly = false;
                 NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, projIdx);
-                state.ActiveSpheres[projIdx] = 0;
-            }
-        }
-
-        private void FireSyncedLaser(Vector2 originCenter, Vector2 direction, EyeBossFightState state)
-        {
-            if (direction == Vector2.Zero) direction = Vector2.UnitY;
-            direction.Normalize();
-
-            int projIdx = Projectile.NewProjectile(
-                new BossMiscEntitySource(),
-                originCenter,
-                direction * 18f,
-                ProjectileID.PhantasmalDeathray,
-                55,
-                1f,
-                Main.myPlayer
-            );
-
-            if (projIdx >= 0 && projIdx < Main.maxProjectiles)
-            {
-                Main.projectile[projIdx].hostile = true;
-                Main.projectile[projIdx].friendly = false;
-                Main.projectile[projIdx].timeLeft = 60;
-                NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, projIdx);
-                state.ActiveLasers.Add(projIdx);
+                state.ActiveSpheres[projIdx] = new SphereRuntimeState();
             }
         }
 
@@ -597,12 +429,6 @@ namespace EyeBossPattern_sofa
             }
             state.PlayerTrueEyes.Clear();
 
-            foreach (int eyeIdx in state.CircleTrueEyes)
-            {
-                DespawnNpcSafely(eyeIdx);
-            }
-            state.CircleTrueEyes.Clear();
-
             foreach (int projIdx in state.ActiveSpheres.Keys)
             {
                 if (projIdx >= 0 && projIdx < Main.maxProjectiles && Main.projectile[projIdx].active)
@@ -611,15 +437,6 @@ namespace EyeBossPattern_sofa
                 }
             }
             state.ActiveSpheres.Clear();
-
-            foreach (int projIdx in state.ActiveLasers)
-            {
-                if (projIdx >= 0 && projIdx < Main.maxProjectiles && Main.projectile[projIdx].active)
-                {
-                    Main.projectile[projIdx].Kill();
-                }
-            }
-            state.ActiveLasers.Clear();
         }
     }
 }
